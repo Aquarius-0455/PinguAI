@@ -34,6 +34,11 @@ export function getPgPool(): Pool {
   return _pool!
 }
 
+export async function checkDbConnection(): Promise<void> {
+  const { pool } = initDbPool()
+  await pool.query('SELECT 1')
+}
+
 export interface AuditCtx {
   userId: string
   genId: () => bigint

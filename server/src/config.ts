@@ -1,9 +1,33 @@
+import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-// 自动加载 .env 文件
-try {
-  process.loadEnvFile()
-} catch {}
+// 固定优先加载 server/.env，避免服务从仓库根目录或其他工作目录启动时读不到配置。
+function loadEnvFiles(): void {
+  if (typeof process.loadEnvFile !== 'function') {
+    throw new Error('加载 .env 需要 Node.js 20.12 或更高版本')
+  }
+
+  const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const candidates = [
+    path.resolve(serverDir, '.env'),
+    path.resolve(process.cwd(), '.env'),
+  ]
+  const loaded = new Set<string>()
+
+  for (const file of candidates) {
+    if (loaded.has(file) || !fs.existsSync(file)) continue
+    try {
+      process.loadEnvFile(file)
+      loaded.add(file)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      throw new Error(`无法加载环境配置文件 ${file}: ${message}`)
+    }
+  }
+}
+
+loadEnvFiles()
 
 export const config = {
   NODE_ENV: process.env.NODE_ENV || 'development',

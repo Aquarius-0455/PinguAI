@@ -140,7 +140,7 @@ flowchart TB
 
 ## 快速开始
 
-**环境要求**：Node.js 20+、pnpm 10、Docker。
+**环境要求**：Node.js 20.12+、pnpm 10、Docker。
 
 ```bash
 # 1. 启动数据库

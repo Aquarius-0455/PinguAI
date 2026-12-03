@@ -2,7 +2,7 @@ import cors from '@fastify/cors'
 import multipart from '@fastify/multipart'
 import Fastify from 'fastify'
 import { config } from './config.js'
-import { initDbPool } from './db/client.js'
+import { checkDbConnection, getPgPool, initDbPool } from './db/client.js'
 import { registerAuth } from './infra/auth.js'
 import { registerChatRoutes } from './routes/chat.js'
 import { registerDriveRoutes } from './routes/drive.js'
@@ -64,15 +64,17 @@ async function bootstrap() {
   // 6. 初始化数据库连接与定时任务调度器
   try {
     initDbPool()
+    await checkDbConnection()
     fastify.log.info('[DB] PostgreSQL pool connected successfully.')
     startJobScheduler(30_000)
     const stopRunner = startJobRunner()
     fastify.addHook('onClose', async () => {
       stopRunner()
       stopJobScheduler()
+      await getPgPool().end()
     })
-  } catch {
-    fastify.log.warn('[DB] Warning: Could not connect to PostgreSQL on startup.')
+  } catch (err) {
+    fastify.log.warn({ err }, '[DB] Could not connect to PostgreSQL on startup.')
   }
 
   // 7. 启动监听
