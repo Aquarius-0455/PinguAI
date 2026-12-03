@@ -6,7 +6,7 @@
 
 **基于 Vercel AI SDK 的全栈 AI Agent 工作台：工具调用、后台 Worker、定时任务、长期记忆、Skills 与 MCP**
 
-[快速开始](#快速开始) · [特性](#特性与完成度) · [配置](#配置) · [扩展](#扩展) · [实现细节](docs/architecture.md)
+[快速开始](#快速开始) · [架构](#架构与调用链) · [特性](#特性与完成度) · [配置](#配置) · [扩展](#扩展) · [实现细节](docs/architecture.md)
 
 </div>
 
@@ -19,6 +19,89 @@
 ## 简介
 
 PinguAI 是一个独立运行的 AI Agent 引擎与 Web 工作台。后端用 Fastify + Vercel AI SDK 实现"模型推理 → 工具调用 → 继续推理"的循环，数据保存在 PostgreSQL，前端是 React 对话界面。模型通过统一网关接入，支持 OpenAI、Claude、Gemini，以及所有兼容 OpenAI 协议的服务（DeepSeek、通义千问、Kimi、Ollama、OneAPI 等）。
+
+## 架构与调用链
+
+```mermaid
+flowchart TB
+  subgraph UI["1 · 交互层 — React 19 + Vite"]
+    Chat["ChatView / Composer<br/>文字、命令、附件"]
+    Drive["DriveModal<br/>文件上传与管理"]
+    Tasks["TaskModal<br/>任务、流水与确认卡"]
+  end
+
+  subgraph API["2 · 接口层 — Fastify"]
+    ChatAPI["/api/chat/messages"]
+    Feed["ThreadFeed + /api/chat/stream<br/>SSE 流式输出"]
+    DriveAPI["/api/drive/*"]
+    JobAPI["/api/jobs/*<br/>/api/confirmations/*"]
+  end
+
+  subgraph Agent["3 · Agent 编排层"]
+    Context["会话历史 + Soul + Skills"]
+    Gateway["模型网关<br/>FLASH / PRO / ULTRA"]
+    Loop["Vercel AI SDK Agent Loop<br/>推理 → 工具 → 继续推理"]
+  end
+
+  subgraph Tools["4 · 工具层"]
+    Files["workspace_files"]
+    Runtime["run_script / safe_cli"]
+    Query["safe_sql_query"]
+    Memory["memory_tool"]
+    Skills["skill_read"]
+    Artifact["interactive_artifact"]
+    JobCreate["job_create"]
+  end
+
+  subgraph Async["5 · 异步任务层"]
+    Scheduler["Scheduler<br/>AT / CRON / CHECK"]
+    Runner["队列 + 租约 + Worker<br/>超时、取消、退避"]
+    WorkerTools["Worker 受限工具集"]
+  end
+
+  subgraph Infra["6 · 基础设施与外部服务"]
+    DB[("PostgreSQL<br/>会话、消息、模型、任务、产物")]
+    FS[("用户工作区<br/>文件、Soul、脚本、报告")]
+    Models["OpenAI / Claude / Gemini<br/>及兼容服务"]
+    MCP["外部 MCP 服务"]
+  end
+
+  Chat -->|"文字 + 附件路径"| ChatAPI
+  Drive -->|"先上传文件"| DriveAPI
+  DriveAPI --> FS
+  ChatAPI --> Context
+  Context --> Loop
+  Gateway --> Loop
+  Loop -->|"模型请求"| Models
+  Loop -->|"对话工具调用"| Files & Runtime & Query & Memory & Skills & Artifact & JobCreate
+  Loop <-->|"tools/list · tools/call"| MCP
+  Files & Runtime & Memory --> FS
+  FS -->|"Soul / Skills"| Context
+  Query --> DB
+  Artifact --> DB
+  Context <--> DB
+  Gateway <--> DB
+  Loop --> Feed
+  Feed -->|"文本、思考、工具事件"| Chat
+
+  JobCreate -->|"NOW 入队 / 定时任务待确认"| DB
+  Tasks <-->|"批准、暂停、恢复、查看结果"| JobAPI
+  JobAPI -->|"批准后 ACTIVE"| DB
+  DB -->|"到点任务"| Scheduler
+  Scheduler -->|"写入 QUEUED"| DB
+  DB -->|"租约领取"| Runner
+  Runner --> WorkerTools
+  WorkerTools --> Files & Runtime & Query & Skills
+  Runner -->|"模型请求"| Gateway
+  Runner -->|"job_report + 终态"| DB
+  DB -->|"状态与报告"| JobAPI
+```
+
+- **文件输入**：先上传到 Drive，对话消息只带工作区相对路径；Agent 需要内容时再调用 `workspace_files` 读取。
+- **对话输出**：模型文本、思考与工具事件通过 SSE 返回；用户和助手的最终文字写入 PostgreSQL。
+- **定时任务**：`job_create` 先创建暂停任务和确认卡，批准后才进入调度队列，Worker 执行结果在任务中心查看。
+
+完整的对话、文件与定时任务时序见 [实现细节](docs/architecture.md)。
 
 ## 特性与完成度
 
