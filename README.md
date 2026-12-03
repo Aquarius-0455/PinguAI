@@ -317,4 +317,4 @@ claude mcp add --transport http pinguai http://localhost:3001/mcp --header "Auth
 
 ## 许可证
 
-待定，请在发布前补充 `LICENSE` 文件并在此处说明。
+本项目基于 [MIT License](LICENSE) 开源，允许使用、修改和再分发，但需保留原始版权与许可声明。
