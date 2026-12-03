@@ -4,6 +4,7 @@ import { createOpenAI } from '@ai-sdk/openai'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { db } from '../db/client.js'
 import { aiModel, type AiModelRow } from '../db/schema.js'
+import { UserFacingError } from '../infra/user-error.js'
 
 export type ModelTier = 'FLASH' | 'PRO' | 'ULTRA'
 export const MODEL_TIERS: readonly ModelTier[] = ['FLASH', 'PRO', 'ULTRA']
@@ -40,7 +41,7 @@ export function fallbackTiers(tier: ModelTier): ModelTier[] {
 export async function loadTierModel(tier: ModelTier = 'FLASH'): Promise<AiModelRow> {
   const rows = await loadAllEnabledModels()
   if (rows.length === 0) {
-    throw new Error('当前未配置任何启用的模型，请点击左下角「模型配置网关」添加并启用模型。')
+    throw new UserFacingError('当前未配置任何启用的模型，请点击左下角「模型配置网关」添加并启用模型。')
   }
 
   // 1. 优先按档位匹配

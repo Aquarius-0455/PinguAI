@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
-import path from 'node:path'
 import { promisify } from 'node:util'
+import { minimalEnv } from '../code-runner/env.js'
+import { config } from '../config.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -55,11 +56,24 @@ export async function executeSafeCli(options: SafeCliOptions): Promise<SafeCliRe
 
   const startTime = Date.now()
 
-  // 1. 构造干净的环境变量集合（隐式注入 Token，不泄露系统无关机密）
-  const sanitizedEnv = {
-    ...process.env,
-    ...env,
+  // 只允许配置里列出的程序名（SAFE_CLI_ALLOWED_BINS），且不能带路径：默认一个都不放行
+  const allowed = config.SAFE_CLI_ALLOWED_BINS
+  if (/[\\/]/.test(bin) || !allowed.includes(bin)) {
+    return {
+      ok: false,
+      exitCode: 126,
+      stdout: '',
+      stderr: '',
+      truncated: false,
+      durationMs: 0,
+      error: allowed.length
+        ? `不允许执行 "${bin}"，当前允许的程序：${allowed.join(', ')}`
+        : 'safe_cli 未启用：请在 server/.env 的 SAFE_CLI_ALLOWED_BINS 里列出允许执行的程序名',
+    }
   }
+
+  // 构造干净的环境变量：不透传服务进程里的数据库连接串、API Key 等机密
+  const sanitizedEnv = minimalEnv(cwd, env)
 
   try {
     const { stdout, stderr } = await execFileAsync(bin, args, {

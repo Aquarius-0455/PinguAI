@@ -5,17 +5,26 @@ import { z } from 'zod'
 import { runInSandbox, runtimeOf } from '../code-runner/sandbox.js'
 import { eq } from 'drizzle-orm'
 import { executeSafeCli } from '../cli-pad/runner.js'
-import { db, getPgPool } from '../db/client.js'
+import { db } from '../db/client.js'
+import { runReadOnlyQuery, checkReadOnlySql } from '../db/readonly.js'
+import { Cron } from 'croner'
+import { kickJobRunner } from '../jobs/kick.js'
+import { bumpWriteCount, insertRun, saveReport } from '../jobs/repository.js'
 import { agentConfirmation, agentJob, agentJobRun, copilotArtifact, copilotArtifactVersion } from '../db/schema.js'
 import { genSnowflakeId } from '../infra/snowflake.js'
+import { resolveInRoot } from '../infra/safe-path.js'
 import { loadExternalMcpTools } from '../mcp/client.js'
 import { loadSkillDetail } from '../skills/loader.js'
-import { userWorkspaceDir, type SoulTarget } from '../soul/paths.js'
-import { readSoul, writeSoul } from '../soul/service.js'
+import { userWorkspaceDir, isProtectedRelPath, type SoulTarget } from '../soul/paths.js'
+import { readSoul, updateSoulFromAgent } from '../soul/service.js'
 
 export interface ToolContext {
   userId: string
   threadId: string
+  /** 后台任务执行时由执行器绑定：job_report 只能写这一次执行 */
+  runId?: bigint
+  /** 后台任务是否允许写入；对话里不设，不限制 */
+  canWrite?: boolean
 }
 
 /**
@@ -27,6 +36,25 @@ export interface ToolContext {
  * 3. 【停用工具】：注释掉对应 key 即可。
  */
 export function getRegisteredTools(ctx: ToolContext) {
+  const { job_report: _jobReport, ...conversationTools } = buildAllTools(ctx)
+  return conversationTools
+}
+
+/**
+ * 后台 Worker 的工具集：只放执行任务需要的几个，不含记忆写入、再派任务和产物。
+ * 只读任务看不到会改东西的工具；任务指定了 allowedTools 时只留清单里的。
+ */
+export function getWorkerTools(ctx: { userId: string; threadId: string; runId: bigint; canWrite: boolean; allowedTools: string[] | null }) {
+  const all = buildAllTools({ userId: ctx.userId, threadId: ctx.threadId, runId: ctx.runId, canWrite: ctx.canWrite }) as Record<string, unknown>
+  let names = ['workspace_files', 'safe_sql_query', 'skill_read']
+  if (ctx.canWrite) names = [...names, 'run_script', 'safe_cli']
+  if (ctx.allowedTools?.length) names = names.filter((n) => ctx.allowedTools!.includes(n))
+  const picked: Record<string, unknown> = { job_report: all.job_report }
+  for (const name of names) picked[name] = all[name]
+  return picked
+}
+
+function buildAllTools(ctx: ToolContext) {
   const { userId, threadId } = ctx
 
   return {
@@ -42,9 +70,15 @@ export function getRegisteredTools(ctx: ToolContext) {
       }),
       execute: async ({ action, path: relPath, content }) => {
         const root = userWorkspaceDir(userId)
-        if (!fs.existsSync(root)) fs.mkdirSync(root, { recursive: true })
-        const target = path.resolve(root, relPath)
-        if (!target.startsWith(root)) return { success: false, error: '非法路径越界' }
+        fs.mkdirSync(root, { recursive: true })
+        // 删除时不跟进符号链接，只删链接本身
+        const target = resolveInRoot(root, relPath, { followLink: action !== 'delete' })
+        if (!target) return { success: false, error: '非法路径越界' }
+        if ((action === 'write' || action === 'delete') && isProtectedRelPath(relPath))
+          return { success: false, error: 'soul/ 与 skills/ 目录不能用文件工具修改：长期记忆请用 memory_tool' }
+        if (action === 'delete' && target === root) return { success: false, error: '不能删除工作区根目录' }
+        if ((action === 'write' || action === 'delete') && ctx.canWrite === false)
+          return { success: false, error: '这个任务是只读的，不能写入或删除文件' }
 
         if (action === 'list') {
           const dir = fs.existsSync(target) ? target : root
@@ -62,11 +96,13 @@ export function getRegisteredTools(ctx: ToolContext) {
           const parent = path.dirname(target)
           if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true })
           fs.writeFileSync(target, content || '', 'utf-8')
+          if (ctx.runId) await bumpWriteCount(ctx.runId)
           return { success: true, message: `已成功保存文件: ${relPath}` }
         }
         if (action === 'delete') {
           if (fs.existsSync(target)) {
             fs.rmSync(target, { recursive: true, force: true })
+            if (ctx.runId) await bumpWriteCount(ctx.runId)
             return { success: true, message: `已删除: ${relPath}` }
           }
           return { success: false, error: '文件不存在' }
@@ -86,6 +122,7 @@ export function getRegisteredTools(ctx: ToolContext) {
         timeoutSeconds: z.number().default(60).describe('超时时间(秒)'),
       }),
       execute: async ({ file, args, timeoutSeconds }) => {
+        if (ctx.runId) await bumpWriteCount(ctx.runId)
         const root = userWorkspaceDir(userId)
         const runtime = runtimeOf(file)
         if (!runtime) return { success: false, error: '仅支持运行 .py 或 .js/.ts 脚本' }
@@ -126,12 +163,11 @@ export function getRegisteredTools(ctx: ToolContext) {
             return { success: true, content: readSoul(userId, target as SoulTarget) }
           }
           if (action === 'append') {
-            const current = readSoul(userId, target as SoulTarget)
-            writeSoul(userId, target as SoulTarget, `${current.trim()}\n\n- ${content.trim()}\n`)
+            await updateSoulFromAgent(userId, target as SoulTarget, (current) => `${current.trim()}\n\n- ${content.trim()}\n`)
             return { success: true, message: `已追加新记忆到 ${target}.md` }
           }
           if (action === 'update') {
-            writeSoul(userId, target as SoulTarget, content)
+            await updateSoulFromAgent(userId, target as SoulTarget, () => content)
             return { success: true, message: `已更新 ${target}.md` }
           }
           return { success: false, error: '未知操作' }
@@ -174,6 +210,24 @@ export function getRegisteredTools(ctx: ToolContext) {
         const isScheduled = triggerType !== 'NOW'
         const requireConfirm = confirm || isScheduled
 
+        // 入参校验：不合法就让模型改，不要建出永远触发不了的任务
+        if (triggerType === 'AT') {
+          const at = runAt ? Date.parse(runAt) : Number.NaN
+          if (!Number.isFinite(at) || at <= Date.now()) return { success: false, error: 'AT 任务需要一个未来的 runAt（ISO 8601，带时区）' }
+        }
+        if (triggerType === 'CRON' || triggerType === 'CHECK') {
+          try {
+            new Intl.DateTimeFormat('en', { timeZone: timezone })
+            new Cron(cron ?? '', { timezone })
+          } catch (e: any) {
+            return { success: false, error: `cron 或时区不合法：${e?.message ?? e}` }
+          }
+        }
+        if (triggerType === 'CHECK') {
+          const checked = checkReadOnlySql(checkQuery ?? '')
+          if (!checked.ok) return { success: false, error: `checkQuery 不可用：${checked.error}` }
+        }
+
         await db().insert(agentJob).values({
           id: jobId,
           userId,
@@ -185,6 +239,7 @@ export function getRegisteredTools(ctx: ToolContext) {
           triggerType,
           runAt: runAt ? new Date(runAt) : null,
           cron: cron ?? null,
+          timezone: timezone ?? null,
           status: requireConfirm ? 'PAUSED' : 'ACTIVE',
           createdUser: userId,
           updatedUser: userId,
@@ -230,18 +285,9 @@ export function getRegisteredTools(ctx: ToolContext) {
           }
         }
 
-        // 立即执行模式
-        const rId = genSnowflakeId()
-        await db().insert(agentJobRun).values({
-          id: rId,
-          userId,
-          jobId,
-          trigger: 'NOW',
-          status: 'RUNNING',
-          startedAt: new Date(),
-          createdUser: userId,
-          updatedUser: userId,
-        })
+        // 立即执行模式：放进队列，由执行器领取
+        const rId = await insertRun({ id: jobId, userId }, 'NOW', instructions)
+        kickJobRunner()
 
         return {
           success: true,
@@ -298,7 +344,6 @@ export function getRegisteredTools(ctx: ToolContext) {
     job_report: tool({
       description: '提交后台异步任务或流水线的最终执行报告与成果文件列表。',
       parameters: z.object({
-        runId: z.string().describe('任务运行实例 ID (Snowflake 字符串)'),
         resultState: z.enum(['DONE', 'PARTIAL', 'NEEDS_DECISION', 'NOTHING', 'FAILED']).describe('最终完成状态'),
         summary: z.string().describe('执行总结汇报（供 PM 和用户查阅）'),
         files: z.array(z.object({
@@ -308,26 +353,12 @@ export function getRegisteredTools(ctx: ToolContext) {
         })).default([]).describe('产出的文件清单'),
         question: z.string().optional().describe('如果需要用户进一步决策，在此提问'),
       }),
-      execute: async ({ runId, resultState, summary, files, question }) => {
-        try {
-          const runBigInt = BigInt(runId)
-          await db().update(agentJobRun).set({
-            status: resultState === 'FAILED' ? 'FAILED' : 'COMPLETED',
-            resultState,
-            summary,
-            files,
-            question,
-            endedAt: new Date(),
-            updatedAt: new Date(),
-          }).where(eq(agentJobRun.id, runBigInt))
-
-          return {
-            success: true,
-            message: `任务 #${runId} 报告已提交，状态更新为 ${resultState}`,
-          }
-        } catch (err: any) {
-          return { success: false, error: err.message || String(err) }
-        }
+      execute: async ({ resultState, summary, files, question }) => {
+        // 执行编号由系统绑定，不由模型传入：模型改不了别的任务的结果
+        if (!ctx.runId) return { success: false, error: 'job_report 只能在后台任务执行时调用' }
+        const saved = await saveReport(ctx.runId, { resultState, summary, files, question })
+        if (!saved) return { success: false, error: '已经交过差了，或这次执行已被要求停止' }
+        return { success: true, message: `报告已提交，状态 ${resultState}` }
       },
     }),
 
@@ -366,6 +397,7 @@ export function getRegisteredTools(ctx: ToolContext) {
         timeoutSeconds: z.number().default(30).describe('超时时间(秒)'),
       }),
       execute: async ({ bin, args, timeoutSeconds }) => {
+        if (ctx.runId) await bumpWriteCount(ctx.runId)
         const root = userWorkspaceDir(userId)
         const res = await executeSafeCli({
           bin,
@@ -391,74 +423,30 @@ export function getRegisteredTools(ctx: ToolContext) {
     safe_sql_query: tool({
       description: '对当前 PostgreSQL 数据库执行只读 SQL 查询（受严格安全防线保护，仅限 SELECT，自动截断最大 100 行）。',
       parameters: z.object({
-        sql: z.string().describe('只读 SQL 语句，例如 "SELECT * FROM ai_model WHERE enabled = 1"'),
+        sql: z.string().describe('只读 SQL 语句，例如 "SELECT code, label, provider FROM ai_model WHERE enabled = 1"'),
       }),
       execute: async ({ sql }) => {
-        const clean = sql.trim().replace(/;+$/, '').trim()
-        const upper = clean.toUpperCase()
-
-        // 1. 硬安全拦截：必须是 SELECT
-        if (!upper.startsWith('SELECT') && !upper.startsWith('WITH')) {
-          return {
-            success: false,
-            error: '安全拦截：仅允许执行只读 SELECT 查询，严禁任何 DML/DDL 写操作！',
-          }
-        }
-
-        // 2. 危险关键词拦截
-        const forbiddenWords = ['INSERT ', 'UPDATE ', 'DELETE ', 'DROP ', 'ALTER ', 'TRUNCATE ', 'GRANT ', 'REVOKE ', 'EXEC ', 'CREATE ']
-        for (const word of forbiddenWords) {
-          if (upper.includes(word)) {
-            return {
-              success: false,
-              error: `安全拦截：查询语句中包含潜在写操作关键字 [${word.trim()}]，已被拒绝。`,
-            }
-          }
-        }
-
-        // 3. 多语句拦截
-        if (clean.includes(';')) {
-          return {
-            success: false,
-            error: '安全拦截：严禁拼接多条 SQL 语句执行。',
-          }
-        }
-
         const startTime = Date.now()
-        try {
-          // 4. 自动附加 LIMIT 兜底（如果未提供 LIMIT）
-          let executableSql = clean
-          if (!upper.includes('LIMIT')) {
-            executableSql = `${clean} LIMIT 100`
-          }
+        // 只读事务 + 超时 + 行数上限；模型 API Key 不会出现在结果里（见 db/readonly.ts）
+        const result = await runReadOnlyQuery(sql)
+        const durationMs = Date.now() - startTime
+        if (!result.ok) return { success: false, durationMs, error: result.error }
 
-          const pool = getPgPool()
-          const result = await pool.query(executableSql)
-          const durationMs = Date.now() - startTime
-
-          // 序列化 BigInt 为字符串以安全传输
-          const rows = result.rows.map((row) => {
-            const sanitized: Record<string, any> = {}
-            for (const [k, v] of Object.entries(row)) {
-              sanitized[k] = typeof v === 'bigint' ? v.toString() : v
-            }
-            return sanitized
-          })
-
-          return {
-            success: true,
-            rowCount: result.rowCount,
-            returnedRows: rows.length,
-            durationMs,
-            rows,
+        // 序列化 BigInt 为字符串以安全传输
+        const rows = result.rows.map((row) => {
+          const sanitized: Record<string, any> = {}
+          for (const [k, v] of Object.entries(row)) {
+            sanitized[k] = typeof v === 'bigint' ? v.toString() : v
           }
-        } catch (err: any) {
-          const durationMs = Date.now() - startTime
-          return {
-            success: false,
-            durationMs,
-            error: `数据库执行错误: ${err.message}`,
-          }
+          return sanitized
+        })
+
+        return {
+          success: true,
+          rowCount: result.rowCount,
+          returnedRows: rows.length,
+          durationMs,
+          rows,
         }
       },
     }),

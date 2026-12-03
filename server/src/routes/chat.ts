@@ -1,4 +1,4 @@
-import { streamText, type CoreMessage } from 'ai'
+import { streamText } from 'ai'
 import type { FastifyInstance } from 'fastify'
 import { nanoid } from 'nanoid'
 import {
@@ -7,28 +7,16 @@ import {
   subscribeFeed,
   type FeedEvent,
 } from '../conversation/feed.js'
+import { appendThreadMessage, getThreadHistory } from '../conversation/history.js'
 import { currentSegment, updateSessionTitle } from '../conversation/sessions.js'
 import { buildModel, loadTierModel } from '../mastra/model-resolver.js'
+import { thinkingOptionsFor } from '../mastra/thinking.js'
 import { buildSkillsPrompt } from '../skills/loader.js'
 import { buildSoulPrompt } from '../soul/service.js'
 import { getFullToolsWithMcp } from '../tools/index.js'
 
-// 会话多轮历史持久化缓存
-const sessionHistory = new Map<string, CoreMessage[]>()
-
-export function getThreadHistory(threadId: string): CoreMessage[] {
-  return sessionHistory.get(threadId) || []
-}
-
-export function appendThreadMessage(threadId: string, msg: CoreMessage) {
-  const current = getThreadHistory(threadId)
-  current.push(msg)
-  if (current.length > 60) {
-    sessionHistory.set(threadId, current.slice(-60))
-  } else {
-    sessionHistory.set(threadId, current)
-  }
-}
+/** 正在生成的回复：停止按钮靠它真正中断模型调用，而不只是通知前端 */
+const activeRuns = new Map<string, { runId: string; controller: AbortController }>()
 
 export async function registerChatRoutes(fastify: FastifyInstance): Promise<void> {
   // 1. 投递消息并触发 AI 流式生成（挂载完整工具集）
@@ -58,7 +46,10 @@ export async function registerChatRoutes(fastify: FastifyInstance): Promise<void
       userPromptText = `${text}\n\n[用户随本条消息附带了以下文件/图片附件，你可以使用 workspace_files 读取或分析]:\n${attachInfo}`
     }
 
-    appendThreadMessage(threadId, { role: 'user', content: userPromptText })
+    await appendThreadMessage(userId, threadId, 'user', userPromptText)
+
+    const controller = new AbortController()
+    activeRuns.set(threadId, { runId, controller })
 
     ;(async () => {
       try {
@@ -85,7 +76,7 @@ ${soulPrompt}`
 
         // 获取当前用户挂载的完整工具集（含本地工具与外部动态 MCP 工具）
         const tools = await getFullToolsWithMcp({ userId, threadId })
-        const messages = getThreadHistory(threadId)
+        const messages = await getThreadHistory(threadId)
 
         const result = streamText({
           model,
@@ -93,6 +84,8 @@ ${soulPrompt}`
           messages,
           tools,
           maxSteps: 8,
+          abortSignal: controller.signal,
+          providerOptions: thinkingOptionsFor(modelRow) as any,
           onError: ({ error }) => {
             console.error('[Chat Error]:', error)
             publishChunk(threadId, runId, {
@@ -137,18 +130,29 @@ ${soulPrompt}`
           }
         }
 
+        if (controller.signal.aborted) {
+          if (fullAssistantText.trim()) await appendThreadMessage(userId, threadId, 'assistant', fullAssistantText)
+          finishThreadRun(threadId, runId, 'aborted')
+          return
+        }
         if (fullAssistantText.trim()) {
-          appendThreadMessage(threadId, { role: 'assistant', content: fullAssistantText })
+          await appendThreadMessage(userId, threadId, 'assistant', fullAssistantText)
         }
 
         finishThreadRun(threadId, runId, 'success')
       } catch (err: any) {
+        if (controller.signal.aborted) {
+          finishThreadRun(threadId, runId, 'aborted')
+          return
+        }
         console.error(`[Chat Stream Error] threadId=${threadId}:`, err)
         publishChunk(threadId, runId, {
           type: 'error',
           error: err.message || String(err),
         })
         finishThreadRun(threadId, runId, 'failed')
+      } finally {
+        if (activeRuns.get(threadId)?.runId === runId) activeRuns.delete(threadId)
       }
     })()
 
@@ -197,8 +201,12 @@ ${soulPrompt}`
   fastify.post('/api/chat/stop', async (req, reply) => {
     const body = (req.body ?? {}) as any
     const threadId = body.threadId
-    if (threadId) {
-      finishThreadRun(threadId, 'stopped', 'aborted')
+    if (typeof threadId === 'string' && threadId) {
+      const active = activeRuns.get(threadId)
+      if (active) {
+        active.controller.abort()
+        finishThreadRun(threadId, active.runId, 'aborted')
+      }
     }
     return { success: true }
   })

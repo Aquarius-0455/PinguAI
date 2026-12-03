@@ -285,9 +285,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ threadId }),
-      }).then(() => {
-        onNewSession()
-      })
+      }).catch(() => undefined)
     }
   }
 

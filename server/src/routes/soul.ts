@@ -3,7 +3,7 @@ import {
   SOUL_TARGETS,
   type SoulTarget,
 } from '../soul/paths.js'
-import { readSoul, writeSoul } from '../soul/service.js'
+import { readSoul, withSoulLock, writeSoul } from '../soul/service.js'
 
 export async function registerSoulRoutes(fastify: FastifyInstance): Promise<void> {
   // 获取记忆内容
@@ -30,7 +30,7 @@ export async function registerSoulRoutes(fastify: FastifyInstance): Promise<void
     }
 
     try {
-      writeSoul(userId, target as SoulTarget, content)
+      await withSoulLock(userId, () => writeSoul(userId, target as SoulTarget, content))
       return { success: true }
     } catch (err: any) {
       return reply.code(400).send({ error: err.message || String(err) })

@@ -3,6 +3,7 @@ import multipart from '@fastify/multipart'
 import Fastify from 'fastify'
 import { config } from './config.js'
 import { initDbPool } from './db/client.js'
+import { registerAuth } from './infra/auth.js'
 import { registerChatRoutes } from './routes/chat.js'
 import { registerDriveRoutes } from './routes/drive.js'
 import { registerJobRoutes } from './routes/jobs.js'
@@ -11,7 +12,8 @@ import { registerModelRoutes } from './routes/models.js'
 import { registerSessionRoutes } from './routes/sessions.js'
 import { registerSkillRoutes } from './routes/skills.js'
 import { registerSoulRoutes } from './routes/soul.js'
-import { startJobScheduler } from './jobs/scheduler.js'
+import { startJobScheduler, stopJobScheduler } from './jobs/scheduler.js'
+import { startJobRunner } from './jobs/runner.js'
 
 // 全局支持 BigInt 转换为字符串 JSON 序列化
 ;(BigInt.prototype as any).toJSON = function () {
@@ -25,9 +27,9 @@ async function bootstrap() {
     },
   })
 
-  // 1. 注册 CORS 跨域插件
+  // 1. 注册 CORS 跨域插件：只放行配置的前端来源，不再对任意网页开放
   await fastify.register(cors, {
-    origin: true,
+    origin: config.CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean),
     credentials: true,
   })
 
@@ -38,18 +40,11 @@ async function bootstrap() {
     },
   })
 
-  // 3. 用户上下文中间件 (单人模式下默认 default_user)
-  fastify.addHook('preHandler', async (req) => {
-    const authHeader = req.headers.authorization
-    let userId = 'default_user'
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.slice(7)
-      if (token && token.length > 0) {
-        userId = token.slice(0, 32)
-      }
-    }
-    ;(req as any).userId = userId
-  })
+  // 3. 访问控制（单用户部署：用户标识固定，不取自客户端；/mcp 必须配置 API_TOKEN 才启用）
+  registerAuth(fastify)
+  if (!config.API_TOKEN && !['127.0.0.1', 'localhost', '::1'].includes(config.HOST)) {
+    fastify.log.warn(`服务监听在 ${config.HOST} 但没有配置 API_TOKEN：接口没有任何认证，任何能访问到它的人都能让 Agent 读写文件、执行脚本`)
+  }
 
   // 4. 探活接口
   fastify.get('/health', async () => {
@@ -71,6 +66,11 @@ async function bootstrap() {
     initDbPool()
     fastify.log.info('[DB] PostgreSQL pool connected successfully.')
     startJobScheduler(30_000)
+    const stopRunner = startJobRunner()
+    fastify.addHook('onClose', async () => {
+      stopRunner()
+      stopJobScheduler()
+    })
   } catch {
     fastify.log.warn('[DB] Warning: Could not connect to PostgreSQL on startup.')
   }

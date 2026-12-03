@@ -1,5 +1,6 @@
 import fs from 'node:fs'
-import path from 'node:path'
+import { writeFileAtomicSync } from '../infra/atomic-write.js'
+import { scanForInjection } from './scan.js'
 import {
   SOUL_LIMITS,
   SOUL_TARGETS,
@@ -53,8 +54,39 @@ export function writeSoul(userId: string, target: SoulTarget, content: string): 
   if (Array.from(content).length > limit) {
     throw new Error(`内容超过 ${target} 的字符上限 (${limit} 字符)`)
   }
-  const file = soulFilePath(userId, target)
-  fs.writeFileSync(file, content, 'utf-8')
+  writeFileAtomicSync(soulFilePath(userId, target), content)
+}
+
+// 同一用户的记忆写入排队执行：AI 的 memory_tool 和用户在界面上保存不会互相覆盖
+const locks = new Map<string, Promise<unknown>>()
+
+export function withSoulLock<T>(userId: string, fn: () => T | Promise<T>): Promise<T> {
+  const next = (locks.get(userId) ?? Promise.resolve()).catch(() => undefined).then(fn)
+  locks.set(userId, next)
+  void next
+    .finally(() => {
+      if (locks.get(userId) === next) locks.delete(userId)
+    })
+    .catch(() => undefined)
+  return next
+}
+
+/**
+ * AI 修改长期记忆：在锁内读出当前内容、生成新内容、做注入扫描，通过才写入。
+ * 扫描看写完后的全文，只放过原样没动过的行，所以拆开拼接、改写上下文都绕不过去。
+ */
+export async function updateSoulFromAgent(
+  userId: string,
+  target: SoulTarget,
+  build: (current: string) => string,
+): Promise<void> {
+  await withSoulLock(userId, () => {
+    const current = readSoul(userId, target)
+    const next = build(current)
+    const hit = scanForInjection(next, current)
+    if (hit) throw new Error(`内容命中「${hit}」规则，没有写入`)
+    writeSoul(userId, target, next)
+  })
 }
 
 export function buildSoulPrompt(userId: string): string {
