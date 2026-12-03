@@ -1,0 +1,10 @@
+{
+  "servers": [
+    {
+      "id": "real-open-apis",
+      "name": "真实公网开放服务(天气/外汇/GitHub)",
+      "url": "http://127.0.0.1:4000/mcp",
+      "enabled": true
+    }
+  ]
+}
