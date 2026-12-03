@@ -10,7 +10,9 @@
 
 </div>
 
-<!-- 建议在此放一张界面截图：docs/images/screenshot.png -->
+<p align="center">
+  <img src="docs/images/screenshot.png" width="900" alt="PinguAI 主界面" />
+</p>
 
 ---
 
