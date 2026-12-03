@@ -224,6 +224,30 @@ CREATE TABLE IF NOT EXISTS copilot_user_setting (
   settings JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 12. 对话历史（持久化，/compact 会把旧消息标记为已压缩并写入摘要）
+CREATE TABLE IF NOT EXISTS pingu_message (
+  id BIGINT PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL DEFAULT 'default_user',
+  thread_id VARCHAR(128) NOT NULL,
+  role VARCHAR(16) NOT NULL,
+  content TEXT NOT NULL,
+  compacted SMALLINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pingu_message_thread_idx ON pingu_message (thread_id, compacted, id);
+
+-- 13. 任务调度与执行器所需的列（旧库升级用，新库上面的建表语句里没有这些列）
+ALTER TABLE agent_job ADD COLUMN IF NOT EXISTS timezone VARCHAR(64);
+ALTER TABLE agent_job ADD COLUMN IF NOT EXISTS last_fired_at TIMESTAMPTZ;
+ALTER TABLE agent_job ADD COLUMN IF NOT EXISTS last_check_result VARCHAR(256);
+ALTER TABLE agent_job ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agent_job ADD COLUMN IF NOT EXISTS backoff_until TIMESTAMPTZ;
+ALTER TABLE agent_job_run ADD COLUMN IF NOT EXISTS lease_owner VARCHAR(128);
+ALTER TABLE agent_job_run ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ;
+ALTER TABLE agent_job_run ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ;
+ALTER TABLE agent_job_run ADD COLUMN IF NOT EXISTS check_result TEXT;
+CREATE INDEX IF NOT EXISTS agent_job_run_queue_idx ON agent_job_run (status, created_at);
 `
 
 export async function runInitDb(): Promise<void> {
@@ -231,7 +255,7 @@ export async function runInitDb(): Promise<void> {
   try {
     console.log('[DB Init] Connecting to database:', config.DATABASE_URL.replace(/:[^:@]+@/, ':****@'))
     await pool.query(INIT_SQL)
-    console.log('[DB Init] 11 tables and indexes initialized successfully!')
+    console.log('[DB Init] 12 tables and indexes initialized successfully!')
   } catch (err: any) {
     console.error('[DB Init Error]:', err.message)
     throw err

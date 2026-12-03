@@ -117,6 +117,11 @@ export const agentJob = pgTable(
     runAt: timestamp('run_at', { withTimezone: true }),
     cron: varchar('cron', { length: 64 }),
     status: varchar('status', { length: 16 }).notNull().default('ACTIVE'), // ACTIVE, PAUSED, ENDED
+    timezone: varchar('timezone', { length: 64 }),
+    lastFiredAt: timestamp('last_fired_at', { withTimezone: true }),
+    lastCheckResult: varchar('last_check_result', { length: 256 }),
+    consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+    backoffUntil: timestamp('backoff_until', { withTimezone: true }),
   },
   (t) => [index('agent_job_owner_idx').on(t.userId, t.deletedAt)],
 )
@@ -148,6 +153,10 @@ export const agentJobRun = pgTable(
     workerThreadId: varchar('worker_thread_id', { length: 128 }),
     deliveredThreadId: varchar('delivered_thread_id', { length: 128 }),
     deliveredAt: timestamp('delivered_at', { withTimezone: true }),
+    leaseOwner: varchar('lease_owner', { length: 128 }),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    cancelRequestedAt: timestamp('cancel_requested_at', { withTimezone: true }),
+    checkResult: text('check_result'),
   },
   (t) => [
     index('agent_job_run_job_idx').on(t.jobId, t.createdAt),
@@ -275,6 +284,20 @@ export const copilotUserSetting = pgTable('copilot_user_setting', {
     .default(sql`'{}'::jsonb`),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`now()`),
 })
+
+export const pinguMessage = pgTable(
+  'pingu_message',
+  {
+    id: bigint('id', { mode: 'bigint' }).primaryKey(),
+    userId: varchar('user_id', { length: 64 }).notNull().default('default_user'),
+    threadId: varchar('thread_id', { length: 128 }).notNull(),
+    role: varchar('role', { length: 16 }).notNull(), // user, assistant
+    content: text('content').notNull(),
+    compacted: smallint('compacted').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (t) => [index('pingu_message_thread_idx').on(t.threadId, t.compacted, t.id)],
+)
 
 export type AiModelRow = typeof aiModel.$inferSelect
 export type PinguSessionRow = typeof pinguSession.$inferSelect

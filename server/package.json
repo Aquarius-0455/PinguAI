@@ -23,6 +23,7 @@
     "@mastra/memory": "1.41.1",
     "@mastra/pg": "1.36.0",
     "ai": "^4.3.16",
+    "croner": "^11.0.1",
     "drizzle-orm": "^0.45.2",
     "fastify": "^5.1.0",
     "jose": "^5.9.6",

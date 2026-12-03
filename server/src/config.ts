@@ -8,11 +8,20 @@ try {
 export const config = {
   NODE_ENV: process.env.NODE_ENV || 'development',
   PORT: Number.parseInt(process.env.PORT || '3001', 10),
-  HOST: process.env.HOST || '0.0.0.0',
+  // 默认只监听本机：接口没有登录，要对外开放请配置 API_TOKEN 或放在带认证的反向代理后面
+  HOST: process.env.HOST || '127.0.0.1',
   CORS_ORIGIN: process.env.CORS_ORIGIN || 'http://localhost:3000',
   DATABASE_URL: process.env.DATABASE_URL || 'postgresql://pingu:pingupassword@localhost:5432/pinguai',
   WORKSPACE_BASE: path.resolve(process.cwd(), process.env.WORKSPACE_BASE || '../workspace'),
-  JWT_SECRET: process.env.JWT_SECRET || 'pingu-ai-default-secret-key-2026',
+  // 访问令牌。配置后所有接口都要带 Authorization: Bearer <API_TOKEN>；/mcp 必须配置才会启用
+  API_TOKEN: process.env.API_TOKEN || '',
+  // safe_sql_query 与条件巡检使用的只读数据库连接串（建议配置，见 server/sql/readonly-role.sql）
+  SQL_READONLY_DATABASE_URL: process.env.SQL_READONLY_DATABASE_URL || '',
+  // safe_cli 允许执行的程序名，逗号分隔。默认为空，即该工具不可用
+  SAFE_CLI_ALLOWED_BINS: (process.env.SAFE_CLI_ALLOWED_BINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
   CODE_RUNNER_MODE: (process.env.CODE_RUNNER_MODE || (process.platform === 'win32' ? 'none' : 'bwrap')) as 'none' | 'bwrap',
   CODE_PYTHON: process.env.CODE_PYTHON || 'python',
 }
